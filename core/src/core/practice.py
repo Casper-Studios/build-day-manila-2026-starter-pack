@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import platform
+import re
 import shutil
+from pathlib import Path
 from datetime import datetime, timezone
 from typing import AsyncIterator
 
@@ -37,17 +40,15 @@ def _build_capture_cmd(ffmpeg: str, camera_index: int) -> list[str]:
 
     if system == "Linux":
         input_fmt = ["-f", "v4l2"]
-        device = f"/dev/video{camera_index}"
+        device = _linux_video_device(camera_index)
     elif system == "Darwin":
-        # avfoundation defaults to ~29.97 fps; many Mac cameras only allow 30.0.
         input_fmt = ["-f", "avfoundation", "-framerate", "30"]
-        device = str(camera_index)
+        device = _avfoundation_input(ffmpeg, camera_index)
     elif system == "Windows":
         input_fmt = ["-f", "dshow"]
-        device = f"video={camera_index}"
+        device = _dshow_input(ffmpeg, camera_index)
     else:
-        input_fmt = ["-f", "v4l2"]
-        device = f"/dev/video{camera_index}"
+        raise OSError(f"Unsupported platform for camera capture: {system}")
 
     return [
         ffmpeg,
@@ -55,8 +56,9 @@ def _build_capture_cmd(ffmpeg: str, camera_index: int) -> list[str]:
         *input_fmt,
         "-i", device,
         "-vframes", "1",
-        "-f", "rawvideo", "-pix_fmt", "rgb24",
-        "-vcodec", "rawvideo",
+        "-an",
+        "-f", "image2pipe",
+        "-vcodec", "png",
         "pipe:1",
     ]
 
@@ -77,15 +79,115 @@ async def _capture_one_frame(cmd: list[str]) -> Image.Image:
     if not stdout:
         raise RuntimeError("ffmpeg returned no data")
 
-    raw = stdout
-    num_bytes = len(raw)
-    for w, h in [(640, 480), (1280, 720), (1920, 1080), (320, 240), (800, 600)]:
-        if w * h * 3 == num_bytes:
-            return Image.frombytes("RGB", (w, h), raw)
+    try:
+        with Image.open(io.BytesIO(stdout)) as image:
+            return image.convert("RGB")
+    except Exception as exc:
+        raise RuntimeError("ffmpeg returned an unreadable image") from exc
 
-    raise RuntimeError(
-        f"Could not determine frame dimensions from {num_bytes} bytes of raw data. "
-        "Try specifying resolution with -video_size in the ffmpeg command."
+
+def _linux_video_device(camera_index: int) -> str:
+    devices = sorted(
+        (path for path in Path("/dev").glob("video*") if path.name[5:].isdigit()),
+        key=lambda path: int(path.name[5:]),
+    )
+    if 0 <= camera_index < len(devices):
+        return str(devices[camera_index])
+    return f"/dev/video{camera_index}"
+
+
+def _avfoundation_input(ffmpeg: str, camera_index: int) -> str:
+    devices = _list_avfoundation_devices(ffmpeg)
+    if 0 <= camera_index < len(devices):
+        return f"{devices[camera_index]}:none"
+    return f"{camera_index}:none"
+
+
+def _dshow_input(ffmpeg: str, camera_index: int) -> str:
+    devices = _list_dshow_devices(ffmpeg)
+    if not devices:
+        raise RuntimeError(
+            "No Windows camera devices were found via FFmpeg DirectShow. "
+            "Check Camera privacy settings and whether another app is using the webcam."
+        )
+    if camera_index < 0 or camera_index >= len(devices):
+        raise RuntimeError(
+            f"Camera index {camera_index} is out of range for Windows. "
+            f"Available cameras: {', '.join(devices)}"
+        )
+    return f"video={devices[camera_index]}"
+
+
+def _list_avfoundation_devices(ffmpeg: str) -> list[str]:
+    result = _run_ffmpeg_sync(
+        ffmpeg,
+        "-hide_banner",
+        "-f",
+        "avfoundation",
+        "-list_devices",
+        "true",
+        "-i",
+        "",
+    )
+    devices: list[str] = []
+    in_video_section = False
+
+    for raw_line in result.stderr.splitlines():
+        line = raw_line.strip()
+        if "AVFoundation video devices" in line:
+            in_video_section = True
+            continue
+        if "AVFoundation audio devices" in line:
+            break
+        if not in_video_section:
+            continue
+        match = re.search(r"\[(\d+)\]\s+(.+)$", line)
+        if match:
+            devices.append(match.group(1))
+
+    return devices
+
+
+def _list_dshow_devices(ffmpeg: str) -> list[str]:
+    result = _run_ffmpeg_sync(
+        ffmpeg,
+        "-hide_banner",
+        "-list_devices",
+        "true",
+        "-f",
+        "dshow",
+        "-i",
+        "dummy",
+    )
+    devices: list[str] = []
+    in_video_section = False
+
+    for raw_line in result.stderr.splitlines():
+        line = raw_line.strip()
+        if "DirectShow video devices" in line:
+            in_video_section = True
+            continue
+        if "DirectShow audio devices" in line:
+            break
+        if not in_video_section:
+            continue
+        if "Alternative name" in line:
+            continue
+        match = re.search(r'"([^"]+)"', line)
+        if match:
+            devices.append(match.group(1))
+
+    return devices
+
+
+def _run_ffmpeg_sync(ffmpeg: str, *args: str):
+    import subprocess
+
+    return subprocess.run(
+        [ffmpeg, *args],
+        capture_output=True,
+        text=True,
+        check=False,
     )
 
 
@@ -112,8 +214,15 @@ async def start_practice(
     except FileNotFoundError as exc:
         print(f"[!] {exc}")
         return
+    except Exception as exc:
+        print(f"[!] Could not initialize ffmpeg: {exc}")
+        return
 
-    cmd = _build_capture_cmd(ffmpeg, camera_index)
+    try:
+        cmd = _build_capture_cmd(ffmpeg, camera_index)
+    except Exception as exc:
+        print(f"[!] Could not configure camera {camera_index}: {exc}")
+        return
 
     try:
         test_frame = await _capture_one_frame(cmd)
